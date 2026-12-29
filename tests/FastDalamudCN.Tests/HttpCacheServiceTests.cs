@@ -101,6 +101,33 @@ public class HttpCacheServiceTests
         Assert.False(cache.TryGetCachedResponse(get, uri, out _));
     }
 
+    [Theory]
+    [InlineData("https://repo.example/plugin.zip?v=2", "application/zip")]
+    [InlineData("https://repo.example/download", "application/octet-stream, APPLICATION/ZIP;q=0.9")]
+    public async Task ZipDownloadsBypassExistingCacheAndLeaveStreamUntouched(string url, string accept)
+    {
+        using var cache = new HttpCacheService(NullLogger<HttpCacheService>.Instance);
+        var uri = new Uri(url);
+        using var manifest = new HttpRequestMessage(HttpMethod.Get, uri);
+        manifest.Headers.Accept.ParseAdd("application/json");
+        using var json = new HttpResponseMessage { Content = new StringContent("[]") };
+        using var first = await cache.CacheResponseAsync(json, manifest, uri, Duration, default);
+
+        using var download = new HttpRequestMessage(HttpMethod.Get, uri);
+        download.Headers.Accept.ParseAdd(accept);
+        Assert.False(cache.TryGetCachedResponse(download, uri, out _));
+
+        using var stream = new MemoryStream(new byte[] { 1, 2, 3 });
+        using var zip = new HttpResponseMessage { Content = new StreamContent(stream) };
+        Assert.Same(zip, await cache.CacheResponseAsync(zip, download, uri, Duration, default));
+        Assert.Equal(0, stream.Position);
+        Assert.True(cache.TryGetCachedResponse(manifest, uri, out var cached));
+        using (cached)
+        {
+            Assert.Equal("[]", await cached.Content.ReadAsStringAsync());
+        }
+    }
+
     [Fact]
     public async Task ReadFailureReturnsOriginalResponse()
     {

@@ -68,6 +68,9 @@ public class HttpCacheService(ILogger<HttpCacheService> logger) : IHttpCacheServ
 
     private static bool CanCache(HttpRequestMessage request, Uri originalUri)
     {
-        return request.Method == HttpMethod.Get && !originalUri.ToString().EndsWith("zip");
+        return request.Method == HttpMethod.Get &&
+               !originalUri.ToString().EndsWith("zip") &&
+               !request.Headers.Accept.Any(value =>
+                   string.Equals(value.MediaType, "application/zip", StringComparison.OrdinalIgnoreCase));
     }
 }
