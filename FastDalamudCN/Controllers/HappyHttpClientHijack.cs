@@ -7,71 +7,69 @@ namespace FastDalamudCN.Controllers;
 
 internal sealed class HappyHttpClientHijack : IDisposable
 {
-    private readonly HttpDelegatingHandler _httpDelegatingHandler;
-
     private readonly object? _happyHttpClient;
     private readonly ILogger<HappyHttpClientHijack> _logger;
 
-    private HttpClient? _originalHttpClient;
-    private FieldInfo? _sharedHttpClientField;
+    private readonly HttpClient _replacement;
+    private readonly FieldInfo? _sharedHttpClientField;
+
+    internal HttpClient? OriginalClient { get; }
 
     public HappyHttpClientHijack(
         IDalamudPluginInterface pluginInterface,
         ILogger<HappyHttpClientHijack> logger,
-        HttpDelegatingHandler httpDelegatingHandler
+        DalamudHttpClients clients
+    ) : this(GetHappyHttpClient(pluginInterface), logger, clients)
+    {
+    }
+
+    internal HappyHttpClientHijack(
+        object? happyHttpClient,
+        ILogger<HappyHttpClientHijack> logger,
+        DalamudHttpClients clients
     )
     {
         _logger = logger;
-        _httpDelegatingHandler = httpDelegatingHandler;
-        var dalamudAssembly = pluginInterface.GetType().Assembly;
-        var dalamudService = dalamudAssembly.GetType("Dalamud.Service`1", true);
-        ArgumentNullException.ThrowIfNull(dalamudAssembly);
-
-        _happyHttpClient = dalamudService?
-#pragma warning disable CS8604 // 引用类型参数可能为 null。
-            .MakeGenericType(dalamudAssembly.GetType("Dalamud.Networking.Http.HappyHttpClient", true))
-#pragma warning restore CS8604 // 引用类型参数可能为 null。
-            .GetMethod("Get")
-            ?.Invoke(null, BindingFlags.Default, null, [], null);
-
-        if (_happyHttpClient != null) Enable();
-    }
-
-    public void Dispose()
-    {
-        if (_happyHttpClient != null && _sharedHttpClientField != null && _originalHttpClient != null)
-        {
-            try
-            {
-                _sharedHttpClientField.SetValue(_happyHttpClient, _originalHttpClient);
-            }
-            catch (Exception e)
-            {
-                _logger.LogError(e, "还原 HappyHttpClient 失败");
-            }
-        }
-    }
-
-    private void Enable()
-    {
+        _happyHttpClient = happyHttpClient;
+        _replacement = clients.Shared;
         if (_happyHttpClient == null) return;
-        
+
         _sharedHttpClientField = _happyHttpClient.GetType()
             .GetField("<SharedHttpClient>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance);
-            
-        if (_sharedHttpClientField is null)
+        if (_sharedHttpClientField?.GetValue(_happyHttpClient) is not HttpClient original)
         {
             _logger.LogError("Failed to get SharedHttpClient field");
             return;
         }
 
-        _originalHttpClient = _sharedHttpClientField.GetValue(_happyHttpClient) as HttpClient;
+        OriginalClient = original;
+        _sharedHttpClientField.SetValue(_happyHttpClient, _replacement);
+    }
 
-        var newHttpClient = new HttpClient(_httpDelegatingHandler)
+    public void Dispose() => Restore();
+
+    internal void Restore()
+    {
+        if (_sharedHttpClientField == null || OriginalClient == null) return;
+
+        try
         {
-            Timeout = TimeSpan.FromSeconds(60)
-        };
+            if (ReferenceEquals(_sharedHttpClientField.GetValue(_happyHttpClient), _replacement))
+            {
+                _sharedHttpClientField.SetValue(_happyHttpClient, OriginalClient);
+            }
+        }
+        catch (Exception e)
+        {
+            _logger.LogError(e, "还原 HappyHttpClient 失败");
+        }
+    }
 
-        _sharedHttpClientField.SetValue(_happyHttpClient, newHttpClient);
+    private static object? GetHappyHttpClient(IDalamudPluginInterface pluginInterface)
+    {
+        var assembly = pluginInterface.GetType().Assembly;
+        return assembly.GetType("Dalamud.Service`1", true)!
+            .MakeGenericType(assembly.GetType("Dalamud.Networking.Http.HappyHttpClient", true)!)
+            .GetMethod("Get")?.Invoke(null, null);
     }
 }

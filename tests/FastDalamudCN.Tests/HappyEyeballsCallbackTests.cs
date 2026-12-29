@@ -82,12 +82,66 @@ public class HappyEyeballsCallbackTests
             connectionBackoffMs: 10,
             attemptTimeout: TimeSpan.FromMilliseconds(60));
 
-        var connected = await callback.ConnectAsync(Host, 443, default);
+        var connected = await callback.ConnectAsync(Host, 443, default).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
 
         Assert.Same(cleanStream, connected);
         Assert.Equal([poisonedIp, cleanIp], attempted);
         Assert.Equal(1, doh.CallCount);
         cleanStream.Dispose();
+    }
+
+    [Fact]
+    public async Task FailedAndCancelledAttemptsCompleteWithoutDoh()
+    {
+        var refused = IPAddress.Parse("203.0.113.1");
+        var cancelled = IPAddress.Parse("203.0.113.2");
+        var resolver = new DnsResolver(
+            NullLogger<DnsResolver>.Instance,
+            (_, _, _) => Task.FromResult(new[] { refused, cancelled }));
+
+        using var callback = new HappyEyeballsCallback(
+            NullLogger<HappyEyeballsCallback>.Instance,
+            new Configuration { EnableCloudflarePreferredIp = false, EnableDohFallback = false },
+            resolver,
+            (ip, _, _) => ip.Equals(refused)
+                ? Task.FromException<Stream>(new SocketException((int)SocketError.ConnectionRefused))
+                : Task.FromCanceled<Stream>(new CancellationToken(true)));
+
+        var error = await Assert.ThrowsAsync<AggregateException>(() =>
+            callback.ConnectAsync(Host, 443, default).AsTask().WaitAsync(TimeSpan.FromSeconds(2)));
+
+        Assert.Contains(error.InnerExceptions, ex => ex is SocketException);
+        Assert.Contains(error.InnerExceptions, ex => ex is OperationCanceledException);
+    }
+
+    [Fact]
+    public async Task CallerCancellationStopsConnectionRaceWithoutDoh()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var doh = new StubDohDnsClient((_, _, _) => throw new InvalidOperationException("DoH should not be called"));
+        var resolver = new DnsResolver(
+            NullLogger<DnsResolver>.Instance,
+            (_, _, _) => Task.FromResult(new[] { IPAddress.Parse("203.0.113.42") }),
+            doh);
+        using var callback = new HappyEyeballsCallback(
+            NullLogger<HappyEyeballsCallback>.Instance,
+            new Configuration { EnableCloudflarePreferredIp = false, EnableDohFallback = true },
+            resolver,
+            async (_, _, ct) =>
+            {
+                started.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                throw new InvalidOperationException("Unreachable");
+            },
+            attemptTimeout: TimeSpan.FromSeconds(10));
+
+        using var cts = new CancellationTokenSource();
+        var connection = callback.ConnectAsync(Host, 443, cts.Token).AsTask();
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connection.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Equal(0, doh.CallCount);
     }
 
     [Fact]

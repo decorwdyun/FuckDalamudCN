@@ -67,6 +67,7 @@ public sealed class FastDalamudCN : IDalamudPlugin
             serviceCollection.AddSingleton<IRequestExecutor>(sp => sp.GetRequiredService<RaceConditionAwareRequestExecutor>());
 
             serviceCollection.AddSingleton<HttpDelegatingHandler>();
+            serviceCollection.AddSingleton(sp => new DalamudHttpClients(sp.GetRequiredService<HttpDelegatingHandler>()));
 
             serviceCollection.AddSingleton<PluginRepositoryHijack>();
             serviceCollection.AddSingleton<HappyHttpClientHijack>();

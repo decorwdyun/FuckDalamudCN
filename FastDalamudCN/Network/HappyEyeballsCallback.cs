@@ -181,7 +181,7 @@ internal class HappyEyeballsCallback : IDisposable
         Stream? winningStream = null;
         try
         {
-            winningStream = await AsyncUtils.FirstSuccessfulTask(tasks).ConfigureAwait(false);
+            winningStream = await FirstConnectedAsync(tasks, token).ConfigureAwait(false);
             if (_logger.IsEnabled(LogLevel.Trace))
             {
                 var remoteIp = winningStream is NetworkStream { Socket.RemoteEndPoint: IPEndPoint ep }
@@ -206,6 +206,29 @@ internal class HappyEyeballsCallback : IDisposable
 
             _ = CleanupAfterRaceAsync(host, port, tasks, winningStream, ctsToDispose, _logger);
         }
+    }
+
+    private static async Task<Stream> FirstConnectedAsync(List<Task<Stream>> tasks, CancellationToken token)
+    {
+        var pending = new List<Task<Stream>>(tasks);
+        var failures = new List<Exception>();
+        while (pending.Count > 0)
+        {
+            var completed = await Task.WhenAny(pending).WaitAsync(token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            pending.Remove(completed);
+            try
+            {
+                return await completed.ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                // 单个连接超时也会产生取消异常，其他地址仍有机会连接成功。
+                failures.Add(error);
+            }
+        }
+
+        throw new AggregateException(failures);
     }
 
     private async Task<Stream> AttemptConnection(

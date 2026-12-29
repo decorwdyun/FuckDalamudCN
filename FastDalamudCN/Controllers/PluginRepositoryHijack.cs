@@ -1,5 +1,4 @@
 ﻿using System.Collections;
-using System.Diagnostics;
 using System.Reflection;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
@@ -11,57 +10,96 @@ namespace FastDalamudCN.Controllers;
 
 internal sealed class PluginRepositoryHijack : IDisposable
 {
-    private readonly IFramework _framework;
-    private readonly ILogger<HappyHttpClientHijack> _logger;
+    private readonly IFramework? _framework;
+    private readonly ILogger<PluginRepositoryHijack> _logger;
     private readonly HijackedPluginRepositoryStore _pluginRepositoryStore;
-
-    private readonly HttpClient _newHttpClient;
+    private readonly DalamudHttpClients _clients;
+    private readonly HappyHttpClientHijack _sharedHijack;
     private readonly object? _pluginManager;
+    private readonly Lock _repoSyncLock;
+    private readonly Dictionary<object, (HttpClient Original, HttpClient Replacement)> _originalClients =
+        new(ReferenceEqualityComparer.Instance);
     private DateTime _nextCheckTime;
-
-    private readonly Dictionary<object, HttpClient> _originalClients = new();
+    private bool _disposed;
 
     public PluginRepositoryHijack(
         IDalamudPluginInterface pluginInterface,
-        ILogger<HappyHttpClientHijack> logger,
+        ILogger<PluginRepositoryHijack> logger,
         IFramework framework,
-        HttpDelegatingHandler httpDelegatingHandler,
-        HijackedPluginRepositoryStore pluginRepositoryStore
+        DalamudHttpClients clients,
+        HijackedPluginRepositoryStore pluginRepositoryStore,
+        HappyHttpClientHijack sharedHijack
+    ) : this(GetPluginManager(pluginInterface), logger, clients, pluginRepositoryStore, sharedHijack)
+    {
+        _framework = framework;
+        if (_pluginManager != null) _framework.Update += Tick;
+    }
+
+    internal PluginRepositoryHijack(
+        object? pluginManager,
+        ILogger<PluginRepositoryHijack> logger,
+        DalamudHttpClients clients,
+        HijackedPluginRepositoryStore pluginRepositoryStore,
+        HappyHttpClientHijack sharedHijack
     )
     {
         _logger = logger;
-        _framework = framework;
+        _pluginManager = pluginManager;
+        _clients = clients;
+        _sharedHijack = sharedHijack;
         _pluginRepositoryStore = pluginRepositoryStore;
-        var dalamudAssembly = pluginInterface.GetType().Assembly;
 
-        _newHttpClient = new HttpClient(httpDelegatingHandler)
+        // 土月在此锁内创建并发布仓库列表。旧版没有该字段，使用本地锁同步轮询和卸载。
+        _repoSyncLock = pluginManager?.GetType()
+            .GetField("repoSyncLock", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?.GetValue(pluginManager) as Lock ?? new Lock();
+
+        try
         {
-            Timeout = TimeSpan.FromSeconds(18)
-        };
-
-        var dalamudService = dalamudAssembly.GetType("Dalamud.Service`1", true);
-        ArgumentNullException.ThrowIfNull(dalamudAssembly);
-#pragma warning disable CS8604 // 引用类型参数可能为 null。
-#pragma warning disable CS8602 // 解引用可能出现空引用。
-        _pluginManager = dalamudService
-#pragma warning restore CS8602 // 解引用可能出现空引用。
-            .MakeGenericType(dalamudAssembly!.GetType("Dalamud.Plugin.Internal.PluginManager", true))
-#pragma warning restore CS8604 // 引用类型参数可能为 null。
-            .GetMethod("Get")
-            .Invoke(null, BindingFlags.Default, null, [], null);
-
-        if (_pluginManager != null) Start();
+            // 新版在插件加载前就已构造下载器，单独替换 SharedHttpClient 不会影响它。
+            var downloader = pluginManager?.GetType().GetProperty("Downloader")?.GetValue(pluginManager);
+            if (downloader != null && !ReplaceClient(downloader, clients.Shared))
+                _logger.LogWarning("未找到 PluginDownloader 的 HttpClient，保留原下载方式。");
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning(e, "接管 PluginDownloader 失败，保留原下载方式。");
+        }
     }
 
     public void Dispose()
     {
-        _framework.Update -= Tick;
-        RestoreOriginalHttpClients();
+        if (_framework != null) _framework.Update -= Tick;
+        using var scope = _repoSyncLock.EnterScope();
+        if (_disposed) return;
+        _disposed = true;
+
+        // 先阻止新仓库继续捕获插件的共享客户端，再还原已接管的下载器和仓库。
+        _sharedHijack.Restore();
+        foreach (var (owner, clients) in _originalClients)
+            RestoreClient(owner, clients.Replacement, clients.Original);
+        _originalClients.Clear();
+        _pluginRepositoryStore.Clear();
+
+        // 新增或重新启用的仓库可能还没等到第一次轮询。
+        if (_pluginManager == null || _sharedHijack.OriginalClient is not { } original) return;
+        try
+        {
+            foreach (var repo in GetRepositories(_pluginManager))
+                RestoreClient(repo, _clients.Shared, original);
+        }
+        catch (Exception e)
+        {
+            _logger.LogError(e, "还原新建仓库的共享 HttpClient 失败");
+        }
     }
 
-    private void Start()
+    private static object? GetPluginManager(IDalamudPluginInterface pluginInterface)
     {
-        _framework.Update += Tick;
+        var assembly = pluginInterface.GetType().Assembly;
+        return assembly.GetType("Dalamud.Service`1", true)!
+            .MakeGenericType(assembly.GetType("Dalamud.Plugin.Internal.PluginManager", true)!)
+            .GetMethod("Get")?.Invoke(null, null);
     }
 
     private void Tick(IFramework framework)
@@ -73,28 +111,23 @@ internal sealed class PluginRepositoryHijack : IDisposable
         }
     }
 
-    private void TryHijackPluginRepository()
+    private static object[] GetRepositories(object pluginManager)
     {
-        if (_pluginManager is null)
-        {
-            _logger.LogError("插件管理器未找到，无法启用插件仓库加速。");
-            return;
-        }
+        var repos = pluginManager.GetType().GetProperty("Repos")?.GetValue(pluginManager) as IList
+                    ?? throw new InvalidOperationException("未找到插件仓库列表。");
+        return repos.Cast<object>().ToArray();
+    }
+
+    internal void TryHijackPluginRepository()
+    {
+        using var scope = _repoSyncLock.EnterScope();
+        if (_disposed || _pluginManager == null) return;
 
         try
         {
-            var thirdReposField = _pluginManager.GetType().GetProperty(
-                "Repos",
-                BindingFlags.Instance | BindingFlags.Public
-            );
-
-            var thirdRepos =
-                (thirdReposField?.GetValue(_pluginManager) as IList ??
-                 throw new InvalidOperationException()).Cast<object>().ToList();
-
             var currentSnapshot = new List<HijackedPluginRepositoryInfo>();
 
-            foreach (var thirdRepo in thirdRepos)
+            foreach (var thirdRepo in GetRepositories(_pluginManager))
             {
                 var pluginMasterUrlProperty = thirdRepo.GetType()
                     .GetProperty("PluginMasterUrl", BindingFlags.Instance | BindingFlags.Public);
@@ -111,28 +144,8 @@ internal sealed class PluginRepositoryHijack : IDisposable
                     isThirdParty = isThirdPartyValue;
                 }
 
-                var httpClientField = thirdRepo.GetType()
-                    .GetField("httpClient", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (httpClientField == null) continue;
-
-                var currentHttpClient = httpClientField.GetValue(thirdRepo) as HttpClient;
-
-                if (ReferenceEquals(currentHttpClient, _newHttpClient))
-                {
-                    currentSnapshot.Add(new HijackedPluginRepositoryInfo(pluginMasterUrl, isThirdParty));
-                    continue;
-                }
-
-                if (currentHttpClient != null)
-                {
-                    _originalClients.TryAdd(thirdRepo, currentHttpClient);
-                }
-
-                httpClientField.SetValue(thirdRepo, _newHttpClient);
-
-                currentSnapshot.Add(new HijackedPluginRepositoryInfo(pluginMasterUrl, isThirdParty));
-
-                _logger.LogTrace($"已接管 {pluginMasterUrl} isThirdParty: {isThirdParty}");
+                var info = new HijackedPluginRepositoryInfo(pluginMasterUrl, isThirdParty);
+                if (ReplaceClient(thirdRepo, _clients.Repository, info)) currentSnapshot.Add(info);
             }
 
             _pluginRepositoryStore.MergeSnapshots(currentSnapshot);
@@ -143,40 +156,33 @@ internal sealed class PluginRepositoryHijack : IDisposable
         }
     }
 
-    private void RestoreOriginalHttpClients()
+    private bool ReplaceClient(object owner, HttpClient replacement, HijackedPluginRepositoryInfo? repo = null)
     {
-        _pluginRepositoryStore.Clear();
+        var field = owner.GetType().GetField("httpClient", BindingFlags.Instance | BindingFlags.NonPublic);
+        if (field?.GetValue(owner) is not HttpClient current) return false;
+        if (ReferenceEquals(current, replacement)) return true;
 
-        if (_originalClients.Count == 0) return;
+        // 新版仓库在构造时缓存 SharedHttpClient，不能把即将随插件释放的客户端当成原值。
+        var original = ReferenceEquals(current, _clients.Shared) ? _sharedHijack.OriginalClient : current;
+        if (original == null) return false;
+        field.SetValue(owner, replacement);
+        _originalClients[owner] = (original, replacement);
+        if (repo != null)
+            _logger.LogTrace("已接管 {Url} isThirdParty: {IsThirdParty}", repo.PluginMasterUrl, repo.IsThirdParty);
+        return true;
+    }
 
+    private void RestoreClient(object owner, HttpClient replacement, HttpClient original)
+    {
         try
         {
-            foreach (var (repo, originalClient) in _originalClients)
-            {
-                try
-                {
-                    var httpClientField = repo.GetType()
-                        .GetField("httpClient", BindingFlags.Instance | BindingFlags.NonPublic);
-
-                    if (httpClientField != null)
-                    {
-                        httpClientField.SetValue(repo, originalClient);
-                    }
-                }
-                catch (Exception innerEx)
-                {
-                    _logger.LogError(innerEx, "还原单个仓库 HttpClient 失败");
-                }
-            }
+            var field = owner.GetType().GetField("httpClient", BindingFlags.Instance | BindingFlags.NonPublic);
+            if (field != null && ReferenceEquals(field.GetValue(owner), replacement))
+                field.SetValue(owner, original);
         }
         catch (Exception e)
         {
-            _logger.LogError(e, "还原插件仓库 HttpClient 过程中发生错误");
-        }
-        finally
-        {
-            _originalClients.Clear();
-            _logger.LogTrace("已还原原始 HttpClient");
+            _logger.LogError(e, "还原 {Owner} 的 HttpClient 失败", owner.GetType().Name);
         }
     }
 }
